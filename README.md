@@ -6,7 +6,9 @@ cirunner 提供两样东西，都由 [ciorch](https://github.com/hoshinojian/cio
    `sha256sum -c` 校验本仓发布的 agent 二进制、装最新 actions runner、注册、启动）。
    非快照机器每台只查询一次发布信息、下载并校验一次 Linux x64 包，各实例独立解包和注册。
    缺少有效的 SHA-256 或摘要不符时中止启动，注册阶段关闭 shell 命令回显。
-   ciorch 经 Go module 依赖本包（当前钉 v0.1.3）。升级模板需要发布新版模块并更新 ciorch 依赖。
+   ciorch 通过 Go module 引用模板，部署版本见其 `go.mod`。2026-12-18 发布的
+   [v0.1.4](https://github.com/hoshinojian/cirunner/releases/tag/v0.1.4) 已用于模板和机器侧。
+   升级时分别更新 ciorch 的模块依赖与运行配置中的 `machine_agent.version/sha256`。
 2. **`cirunner` 机器侧二进制**（GitHub Release `v0.1.x`，`cirunner-linux-amd64`）：装在 runner
    机器 `/usr/local/bin/cirunner`，由编排器经 ssh 以 root 调用：
 
