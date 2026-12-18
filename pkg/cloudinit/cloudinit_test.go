@@ -218,13 +218,52 @@ func TestTwoInstances(t *testing.T) {
 	}
 }
 
+// 两个实例共用同一个已验证的包，但不能共用安装目录或注册信息。
+func TestRunnerInstallOnce(t *testing.T) {
+	p := validParams()
+	p.RunnersPerDroplet = 2
+	s := renderOK(t, p)
+	_, install, found := strings.Cut(s, "echo agent > /var/lib/cirunner/stage")
+	if !found {
+		t.Fatal("缺 agent 阶段标记")
+	}
+	install, _, _ = strings.Cut(install, "echo runner-download")
+	for _, once := range []string{"releases/latest", "releases/download/", ".digest", "sha256sum -c -", "./bin/installdependencies.sh"} {
+		if n := strings.Count(install, once); n != 1 {
+			t.Errorf("每台机器应只执行一次 %q，实际 %d 次", once, n)
+		}
+	}
+	download := strings.Index(install, "releases/download/")
+	verify := strings.Index(install, "sha256sum -c -")
+	if download < 0 || verify < download || strings.Index(install, "tar xzf") < verify {
+		t.Error("应在下载之后、首次解包之前校验 SHA256")
+	}
+	for _, dir := range []string{"/opt/actions-runner-a", "/opt/actions-runner-b"} {
+		if !strings.Contains(install, "-C "+dir) {
+			t.Errorf("应独立解包到 %s", dir)
+		}
+	}
+}
+
+func TestRegistrationDisablesTracing(t *testing.T) {
+	s := renderOK(t, validParams())
+	head, _, ok := strings.Cut(s, "--token ")
+	if !ok || strings.LastIndex(head, "set +x") <= strings.LastIndex(head, "set -eux") {
+		t.Fatal("注册前须关闭 xtrace，避免 cloud-init 输出注册令牌")
+	}
+}
+
 // golden 文件：锁定整体产物（防止模板被无意改动）。
 func TestGolden(t *testing.T) {
 	got := renderOK(t, validParams())
 	golden := "testdata/golden.yaml"
 	if os.Getenv("UPDATE_GOLDEN") != "" {
-		os.MkdirAll("testdata", 0o755)
-		os.WriteFile(golden, []byte(got), 0o644)
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		t.Log("golden 已更新")
 		return
 	}

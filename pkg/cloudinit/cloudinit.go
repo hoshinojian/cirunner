@@ -145,24 +145,43 @@ runcmd:
     set -eux
     BAKED=0; [ -f /var/lib/cirunner/baked ] && BAKED=1
     if [ "$BAKED" = 0 ]; then
+      # Resolve one release per host. Verify the exact asset before unpacking
+      # independent copies; never share a writable runner installation.
+      (
+        work=$(mktemp -d)
+        trap 'rm -f -- "$work/release.json" "$work/runner.tgz"; rmdir -- "$work"' EXIT
+        curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 --retry-max-time 40 \
+          -o "$work/release.json" https://api.github.com/repos/actions/runner/releases/latest
+        info=$(jq -ser '
+          select(length == 1) | .[0] |
+          (.tag_name | ltrimstr("v") | select(test("^[0-9]+[.][0-9]+[.][0-9]+\\z"))) as $v |
+          [.assets[] | select(.name == "actions-runner-linux-x64-\($v).tar.gz")] |
+          select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}\\z")) |
+          [$v, ltrimstr("sha256:")] | join(" ")
+        ' "$work/release.json") || { echo "bad runner release or missing SHA256" >&2; exit 1; }
+        VER=${info%% *}
+        SHA=${info#* }
+        case "$VER" in
+          ''|*[!0-9.]*) echo "bad runner version: $VER" >&2; exit 1;;
+        esac
+        curl -fsSL --retry 2 --connect-timeout 10 --max-time 180 --retry-max-time 120 \
+          -o "$work/runner.tgz" "https://github.com/actions/runner/releases/download/v${VER}/actions-runner-linux-x64-${VER}.tar.gz"
+        echo "$SHA  $work/runner.tgz" | sha256sum -c -
 {{- range .Instances}}
-      mkdir -p {{.Dir}}
-      cd {{.Dir}}
-      VER=$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest | jq -r '.tag_name | ltrimstr("v")')
-      case "$VER" in
-        ''|*[!0-9.]*) echo "bad runner version: $VER" >&2; exit 1;;
-      esac
-      curl -fsSL -o runner.tgz "https://github.com/actions/runner/releases/download/v${VER}/actions-runner-linux-x64-${VER}.tar.gz"
-      tar xzf runner.tgz
-      rm -f runner.tgz
-      ./bin/installdependencies.sh
+        mkdir -p {{.Dir}}
+        tar xzf "$work/runner.tgz" -C {{.Dir}}
 {{- end}}
+        # System dependencies are host-wide.
+        cd {{(index .Instances 0).Dir}}
+        ./bin/installdependencies.sh
+      )
     fi
     echo runner-download > /var/lib/cirunner/stage
   - |
     #!/bin/sh
     # Register each runner instance (the only non-baked step besides start).
-    set -eux
+    set +x
+    set -eu
     echo runner-config > /var/lib/cirunner/stage
 {{- range .Instances}}
     chown -R runner: {{.Dir}}
@@ -203,7 +222,7 @@ func Render(p Params) ([]byte, error) {
 		return nil, fmt.Errorf("RunnerName %q 非法（须字母数字.-）", p.RunnerName)
 	}
 	if !tokenRe.MatchString(p.Token) {
-		return nil, fmt.Errorf("Token 非法（须 >=16 位 token 字符集）")
+		return nil, fmt.Errorf("参数 Token 非法（须 >=16 位 token 字符集）")
 	}
 	if !urlRe.MatchString(p.RepoURL) {
 		return nil, fmt.Errorf("RepoURL %q 须为 https://host/owner/name", p.RepoURL)
@@ -212,7 +231,7 @@ func Render(p Params) ([]byte, error) {
 		return nil, fmt.Errorf("ServiceRepo %q 非法（owner-name 连字符形式，坑 4：点号会 Unit not found）", p.ServiceRepo)
 	}
 	if len(p.Labels) == 0 {
-		return nil, fmt.Errorf("Labels 不能为空")
+		return nil, fmt.Errorf("参数 Labels 不能为空")
 	}
 	for _, l := range p.Labels {
 		if !labelRe.MatchString(l) {
