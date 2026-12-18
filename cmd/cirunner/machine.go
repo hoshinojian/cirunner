@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -21,25 +22,49 @@ import (
 // machineCommands 是机器侧子命令集合。
 var machineCommands = map[string]bool{"health": true, "diag": true, "act": true}
 
+type machineArgs struct {
+	json   bool
+	lines  int
+	action string
+}
+
+func parseMachineArgs(sub string, args []string) (machineArgs, error) {
+	o := machineArgs{lines: 200}
+	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&o.json, "json", false, "输出 JSON（默认人读中文）")
+	if sub == "diag" {
+		fs.IntVar(&o.lines, "lines", 200, "各文本段截取的末尾行数")
+	}
+	// 只移动 act 的首个动作名，保留 --lines 200 这样的选项和值。
+	if sub == "act" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		args = append(append([]string{}, args[1:]...), args[0])
+	}
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if o.lines <= 0 {
+		return o, fmt.Errorf("--lines 必须为正整数")
+	}
+	if sub == "act" {
+		if fs.NArg() != 1 {
+			return o, fmt.Errorf("用法: cirunner act <restart-runner|stop-runner|clean-work> [--json]")
+		}
+		o.action = fs.Arg(0)
+	} else if fs.NArg() != 0 {
+		return o, fmt.Errorf("%s 不接受位置参数", sub)
+	}
+	return o, nil
+}
+
 // runMachineCommand 处理 health/diag/act；返回 (handled, exitCode)。
 func runMachineCommand(sub string, args []string) (bool, int) {
 	if !machineCommands[sub] {
 		return false, 0
 	}
-	// §5.4 的用法是 flag 在位置参数之后（act <name> --json）：Go flag 遇首个
-	// 位置参数即停，后面的 flag 会落进 Args()——先手工分离再 Parse。
-	var flagArgs, positional []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			flagArgs = append(flagArgs, a)
-		} else {
-			positional = append(positional, a)
-		}
-	}
-	fs := flag.NewFlagSet(sub, flag.ContinueOnError)
-	jsonOut := fs.Bool("json", false, "输出 JSON（编排器消费；默认人读中文）")
-	lines := fs.Int("lines", 200, "diag：各文本段截取的末尾行数")
-	if err := fs.Parse(flagArgs); err != nil {
+	o, err := parseMachineArgs(sub, args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cirunner:", err)
 		return true, 2
 	}
 
@@ -59,7 +84,7 @@ func runMachineCommand(sub string, args []string) (bool, int) {
 		host := sys.NewHost()
 		ctx := context.Background()
 		r := health.Collect(ctx, host)
-		if *jsonOut {
+		if o.json {
 			emitJSON(r)
 		} else {
 			printHealthHuman(r)
@@ -74,8 +99,8 @@ func runMachineCommand(sub string, args []string) (bool, int) {
 		}
 		host := sys.NewHost()
 		ctx := context.Background()
-		r := diag.Collect(ctx, host, *lines)
-		if *jsonOut {
+		r := diag.Collect(ctx, host, o.lines)
+		if o.json {
 			emitJSON(r)
 		} else {
 			printDiagHuman(r)
@@ -85,19 +110,15 @@ func runMachineCommand(sub string, args []string) (bool, int) {
 		}
 		return true, 0
 	case "act":
-		if len(positional) != 1 {
-			fmt.Fprintln(os.Stderr, "用法: cirunner act <restart-runner|stop-runner|clean-work> --json")
-			return true, 2
-		}
 		var r act.Result
-		switch positional[0] {
+		switch o.action {
 		case "restart-runner", "stop-runner", "clean-work":
 			if !requireRoot() {
 				return true, 1
 			}
 			host := sys.NewHost()
 			ctx := context.Background()
-			switch positional[0] {
+			switch o.action {
 			case "restart-runner":
 				r = act.RestartRunner(ctx, host)
 			case "stop-runner":
@@ -106,10 +127,10 @@ func runMachineCommand(sub string, args []string) (bool, int) {
 				r = act.CleanWork(ctx, host)
 			}
 		default:
-			fmt.Fprintf(os.Stderr, "cirunner: 未知动作 %q（白名单：restart-runner/stop-runner/clean-work）\n", positional[0])
+			fmt.Fprintf(os.Stderr, "cirunner: 未知动作 %q（白名单：restart-runner/stop-runner/clean-work）\n", o.action)
 			return true, 2
 		}
-		if *jsonOut {
+		if o.json {
 			emitJSON(r)
 		} else {
 			fmt.Printf("动作 %s：%s\n", r.Action, detail(r))
