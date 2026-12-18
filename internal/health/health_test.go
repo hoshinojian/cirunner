@@ -112,3 +112,28 @@ func TestWorkerAbsentStillOK(t *testing.T) {
 		t.Fatal("Worker 应判不在")
 	}
 }
+
+func TestDiskAndListenerBoundaries(t *testing.T) {
+	h := healthyHost()
+	f := h.Cmd.(*fakeCmd)
+	for _, tc := range []struct {
+		df string
+		ok bool
+	}{
+		{"F 100 100 0 100% /", false}, {"broken", false}, {"F 100 90 10 90% /", true},
+	} {
+		f.set("df -P /", "Filesystem blocks Used Available Capacity Mounted\n"+tc.df)
+		if got := Collect(t.Context(), h).OK; got != tc.ok {
+			t.Errorf("df %q: ok=%v", tc.df, got)
+		}
+	}
+	f.set("systemctl list-units actions.runner.*", "actions.runner.demo-a.service loaded active running\nactions.runner.demo-b.service loaded active running")
+	f.add("systemctl show actions.runner.demo-", "active")
+	if Collect(t.Context(), h).OK {
+		t.Error("双实例只有一个 Listener 不应健康")
+	}
+	f.set("pgrep -f Runner.Listener", "123\n456\n")
+	if !Collect(t.Context(), h).OK {
+		t.Error("两个 Listener 都在应健康")
+	}
+}

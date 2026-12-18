@@ -93,3 +93,28 @@ func TestStopRunnerNoUnits(t *testing.T) {
 		t.Fatal("无 unit 应失败")
 	}
 }
+
+func TestCleanWorkRequiresStoppedRunners(t *testing.T) {
+	const u = "actions.runner.demo-repo.mc-1.service"
+	for _, f := range []*fakeAct{
+		{},
+		{units: []string{u}, states: map[string]string{u: "activating"}},
+		{units: []string{u}, states: map[string]string{u: "deactivating"}},
+		{units: []string{u}, states: map[string]string{u: ""}},
+		{units: []string{u}, states: map[string]string{u: "inactive"}, pgrepOn: "Runner.Worker"},
+		{units: []string{u}, states: map[string]string{u: "inactive"}, pgrepOn: "Runner.Listener"},
+	} {
+		if r := CleanWork(t.Context(), hostWith(f)); r.OK || strings.Contains(strings.Join(f.calls, " "), "rm -rf") {
+			t.Errorf("未确认停止却执行了清理: %+v", f)
+		}
+	}
+}
+
+func TestRestartRunnerCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	f := &fakeAct{units: []string{"actions.runner.demo-repo.mc-1.service"}}
+	if r := RestartRunner(ctx, hostWith(f)); r.OK || len(f.calls) != 0 {
+		t.Errorf("取消后不应执行重启: %v", f.calls)
+	}
+}

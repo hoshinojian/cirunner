@@ -68,20 +68,15 @@ func TestPgrep(t *testing.T) {
 	f := &fakeSys{}
 	f.add("pgrep -f Runner.Listener", "111\n222\n") // rpd=2 双实例
 	h := &Host{Cmd: f}
-	if ok, pid, _ := h.PgrepRunning(context.Background(), "Runner.Listener"); !ok || pid != 111 {
-		t.Fatalf("应运行 pid=111: %v %d", ok, pid)
+	if pid, n, err := h.Pgrep(t.Context(), "Runner.Listener"); err != nil || pid != 111 || n != 2 {
+		t.Fatalf("应返回 pid=111、计数 2: %v %v %v", pid, n, err)
 	}
-	if n := h.PgrepCount(context.Background(), "Runner.Listener"); n != 2 {
-		t.Fatalf("应计 2 个，got %d", n)
+	if pid, n, err := h.Pgrep(t.Context(), "Runner.Worker"); err != nil || pid != 0 || n != 0 {
+		t.Fatalf("空输出应判不在: %v %v %v", pid, n, err)
 	}
-	f2 := &fakeSys{}
-	f2.add("pgrep -f Runner.Worker", "") // 无匹配：真实 pgrep 退出码非零，fake 空输出
-	h2 := &Host{Cmd: f2}
-	if ok, _, _ := h2.PgrepRunning(context.Background(), "Runner.Worker"); ok {
-		t.Fatal("空输出应判不在")
-	}
-	if n := h2.PgrepCount(context.Background(), "Runner.Worker"); n != 0 {
-		t.Fatal("空输出计数应为 0")
+	f.addErr("pgrep", "", context.DeadlineExceeded)
+	if _, _, err := h.Pgrep(t.Context(), "Runner.Listener"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("查询失败不能视为已停: %v", err)
 	}
 }
 
@@ -137,5 +132,14 @@ func TestRunnerUnits(t *testing.T) {
 	}
 	if len(units) != 2 || units[0] != "actions.runner.demo-repo.mc-1.service" {
 		t.Fatalf("解析不对: %v", units)
+	}
+}
+
+func TestRunnerUnitsAfterStop(t *testing.T) {
+	f := &fakeSys{}
+	f.add("systemctl list-unit-files actions.runner.*", "actions.runner.demo-repo.mc-1.service enabled enabled\n")
+	units, err := (&Host{Cmd: f}).RunnerUnits(t.Context())
+	if err != nil || len(units) != 1 || units[0] != "actions.runner.demo-repo.mc-1.service" {
+		t.Fatalf("停止后不在内存的服务仍应可查: %v, %v", units, err)
 	}
 }

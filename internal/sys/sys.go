@@ -4,6 +4,7 @@ package sys
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -55,6 +56,13 @@ func (h *Host) RunnerUnits(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 停止后 systemd 可能卸载 inactive unit。仍须能找到已安装的服务并查询其状态。
+	if len(strings.TrimSpace(string(out))) == 0 {
+		out, err = h.Cmd.Run(ctx, "systemctl", "list-unit-files", "actions.runner.*", "--no-legend", "--no-pager")
+		if err != nil {
+			return nil, err
+		}
+	}
 	var units []string
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
@@ -62,7 +70,7 @@ func (h *Host) RunnerUnits(ctx context.Context) ([]string, error) {
 			continue
 		}
 		unit := strings.Fields(line)[0]
-		if strings.HasPrefix(unit, "actions.runner.") {
+		if strings.HasPrefix(unit, "actions.runner.") && strings.HasSuffix(unit, ".service") {
 			units = append(units, unit)
 		}
 	}
@@ -93,26 +101,27 @@ func (h *Host) JournalTail(ctx context.Context, unit string, n int) (string, err
 	return string(out), nil
 }
 
-// PgrepCount 统计匹配进程数（pgrep -f，按行数）。
-func (h *Host) PgrepCount(ctx context.Context, pattern string) int {
+// Pgrep 一次查询返回首个 PID 和总数。退出码 1 表示无匹配，其他错误不能当作进程已停。
+func (h *Host) Pgrep(ctx context.Context, pattern string) (pid, count int, err error) {
 	out, err := h.Cmd.Run(ctx, "pgrep", "-f", pattern)
-	if err != nil || len(out) == 0 {
-		return 0
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return 0, 0, nil
+		}
+		return 0, 0, err
 	}
-	return len(strings.Split(strings.TrimSpace(string(out)), "\n"))
-}
-
-// PgrepRunning 判断进程模式是否存在（pgrep -f）。
-func (h *Host) PgrepRunning(ctx context.Context, pattern string) (bool, int, error) {
-	out, err := h.Cmd.Run(ctx, "pgrep", "-f", pattern)
-	if err != nil || len(out) == 0 {
-		return false, 0, nil // pgrep 无匹配时退出码非零/输出为空：视为不存在
+	for _, field := range strings.Fields(string(out)) {
+		n, err := strconv.Atoi(field)
+		if err != nil || n <= 0 {
+			return 0, 0, fmt.Errorf("pgrep %s 返回无效 PID", pattern)
+		}
+		if count == 0 {
+			pid = n
+		}
+		count++
 	}
-	pid, convErr := strconv.Atoi(strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0]))
-	if convErr != nil {
-		return true, 0, nil
-	}
-	return true, pid, nil
+	return pid, count, nil
 }
 
 // DiskRootFreePct 返回根分区可用百分比。

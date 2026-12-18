@@ -23,6 +23,9 @@ var listenerWait = 30 * time.Second
 
 // RestartRunner 重启全部 runner 实例并等待 Listener。
 func RestartRunner(ctx context.Context, h *sys.Host) Result {
+	if err := ctx.Err(); err != nil {
+		return Result{Action: "restart-runner", Detail: err.Error()}
+	}
 	units, err := h.RunnerUnits(ctx)
 	if err != nil {
 		return Result{Action: "restart-runner", OK: false, Detail: fmt.Sprintf("列 unit 失败: %v", err)}
@@ -35,16 +38,20 @@ func RestartRunner(ctx context.Context, h *sys.Host) Result {
 	}
 	// rpd=2 时要等 Listener 数达到 unit 数（复审修正：出现一个就报成功会漏判
 	// 另一实例挂起）
-	deadline := time.Now().Add(listenerWait)
-	for time.Now().Before(deadline) {
-		if h.PgrepCount(ctx, "Runner.Listener") >= len(units) {
-			return Result{Action: "restart-runner", OK: true,
-				Detail: fmt.Sprintf("已重启 %d 个实例，Listener 全部出现", len(units))}
+	wait, cancel := context.WithTimeout(ctx, listenerWait)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if _, n, err := h.Pgrep(wait, "Runner.Listener"); err == nil && n >= len(units) {
+			return Result{Action: "restart-runner", OK: true, Detail: fmt.Sprintf("已重启 %d 个实例，Listener 全部出现", len(units))}
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-wait.Done():
+			return Result{Action: "restart-runner", Detail: fmt.Sprintf("等待 %d 个 Listener 失败（建议 diag）: %v", len(units), wait.Err())}
+		case <-ticker.C:
+		}
 	}
-	return Result{Action: "restart-runner", OK: false,
-		Detail: fmt.Sprintf("已重启但 30s 内 Listener 数未达 %d（P139 式挂起，建议 diag）", len(units))}
 }
 
 // StopRunner 停止全部 runner 实例。
@@ -68,14 +75,26 @@ func CleanWork(ctx context.Context, h *sys.Host) Result {
 	if err != nil {
 		return Result{Action: "clean-work", OK: false, Detail: fmt.Sprintf("列 unit 失败: %v", err)}
 	}
+	if len(units) == 0 {
+		return Result{Action: "clean-work", Detail: "未找到 runner 服务，无法确认已停止"}
+	}
 	for _, u := range units {
 		state, err := h.UnitState(ctx, u)
 		if err != nil {
 			return Result{Action: "clean-work", OK: false, Detail: fmt.Sprintf("查 %s 状态失败: %v", u, err)}
 		}
-		if state == "active" {
+		if state != "inactive" {
 			return Result{Action: "clean-work", OK: false,
-				Detail: fmt.Sprintf("%s 仍在 active（先 stop-runner）", u)}
+				Detail: fmt.Sprintf("%s 状态为 %q（先 stop-runner）", u, state)}
+		}
+	}
+	for _, process := range []string{"Runner.Listener", "Runner.Worker"} {
+		_, n, err := h.Pgrep(ctx, process)
+		if err != nil {
+			return Result{Action: "clean-work", Detail: fmt.Sprintf("检查 %s 失败: %v", process, err)}
+		}
+		if n > 0 {
+			return Result{Action: "clean-work", Detail: process + " 仍在运行"}
 		}
 	}
 	if _, err := h.Cmd.Run(ctx, "sh", "-c", "rm -rf /opt/actions-runner*/_work/*"); err != nil {

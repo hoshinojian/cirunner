@@ -65,10 +65,11 @@ func Collect(ctx context.Context, h *sys.Host) Report {
 		}
 	}
 
-	if ok, pid, _ := h.PgrepRunning(ctx, "Runner.Listener"); ok {
+	pid, listeners, _ := h.Pgrep(ctx, "Runner.Listener")
+	if listeners > 0 {
 		c.ListenerProcess = Process{Running: true, PID: pid}
 	}
-	if ok, pid, _ := h.PgrepRunning(ctx, "Runner.Worker"); ok {
+	if pid, n, _ := h.Pgrep(ctx, "Runner.Worker"); n > 0 {
 		c.WorkerProcess = Process{Running: true, PID: pid}
 	}
 
@@ -80,13 +81,13 @@ func Collect(ctx context.Context, h *sys.Host) Report {
 	c.UptimeSec, _ = h.UptimeSec(ctx)
 
 	r.Checks = c
-	r.OK = judge(c)
+	r.OK = judge(c, listeners)
 	return r
 }
 
 // judge 按 §5.4：cloud-init error、runner 服务非 active、Listener 不在、
 // docker 非 active、磁盘 <10% 任一成立即 ok=false。
-func judge(c Checks) bool {
+func judge(c Checks, listeners int) bool {
 	if c.CloudInit.Status == "error" {
 		return false
 	}
@@ -98,14 +99,12 @@ func judge(c Checks) bool {
 			return false
 		}
 	}
-	if !c.ListenerProcess.Running {
+	if listeners < len(c.RunnerServices) {
 		return false
 	}
 	if !c.Docker.Active {
 		return false
 	}
-	if c.DiskRootFreePct > 0 && c.DiskRootFreePct < diskFreeFloorPct {
-		return false
-	}
-	return true
+	// df 解析失败的零值同样不能通过检查。
+	return c.DiskRootFreePct >= diskFreeFloorPct
 }

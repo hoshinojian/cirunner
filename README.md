@@ -14,6 +14,12 @@ cirunner 提供两样东西，都由 [ciorch](https://github.com/hoshinojian/cio
    cirunner act <restart-runner|stop-runner|clean-work> [--json]   白名单动作
    ```
 
+当前源码中，`diag` 接受 `--lines 200` 和 `--lines=200`，行数须为正数。
+诊断 JSON 含缩进、转义和末尾换行最多 1 MiB。先保留短段，再把剩余额度分给长日志的头尾。
+`health` 会核对 Listener 数量和服务数，根分区容量未知或可用率低于 10% 时也报告异常。
+执行 `clean-work` 前须确认至少有一个 runner 服务、所有服务均为 `inactive`、
+且 Listener 和 Worker 进程都已退出。任一检查失败时保留工作目录。
+
 调度（观察队列、建删机、事故与诊断）全部在 ciorch。全景说明见 ciorch 仓 `docs/HANDBOOK.md`。
 
 ## 沿革：原型调度器（已退役）
