@@ -3,7 +3,11 @@
 package diag
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
+	"slices"
+	"unicode/utf8"
 
 	"github.com/hoshinojian/cirunner/internal/health"
 	"github.com/hoshinojian/cirunner/internal/sys"
@@ -82,33 +86,116 @@ func Collect(ctx context.Context, h *sys.Host, lines int) Report {
 		return h.AptHistoryTail(ctx, lines)
 	})
 
-	truncateSections(r.Sections)
+	r.limitOutput()
 	return r
 }
 
-// truncateSections 按总上限截断（保头去尾：优先保留 error 信息）。
-func truncateSections(sections map[string]Section) {
-	total := 0
-	for _, v := range sections {
-		total += len(v.Text) + len(v.Err)
+// limitOutput 只序列化一次报告框架。每个非空字段放一个单字节占位符，
+// 其余预算按 JSON 转义后的字节数分给各段，先保全短段，长段平分余额。
+func (r *Report) limitOutput() {
+	type field struct {
+		key   string
+		isErr bool
+		size  int
 	}
-	if total <= maxTotalBytes {
+	frame := Report{Health: r.Health, Sections: make(map[string]Section, len(r.Sections))}
+	fields := make([]field, 0, len(r.Sections))
+	for key, s := range r.Sections {
+		var stub Section
+		if s.Text != "" {
+			stub.Text = "x"
+			fields = append(fields, field{key, false, jsonSize(s.Text)})
+		}
+		if s.Err != "" {
+			stub.Err = "x"
+			fields = append(fields, field{key, true, jsonSize(s.Err)})
+		}
+		frame.Sections[key] = stub
+	}
+	b, err := json.MarshalIndent(frame, "", "  ")
+	remaining := maxTotalBytes - 1 - len(b) + len(fields) // CLI 行尾换行
+	if err != nil || remaining < len(fields) {
+		*r = Report{Sections: map[string]Section{"diag": {Err: "健康检查输出过大，无法在 1 MiB 内返回"}}}
 		return
 	}
-	// 超限：等比砍每段，保 1KB 头部（错误信息通常在头尾）
-	budget := maxTotalBytes
-	for k, v := range sections {
-		share := maxTotalBytes / len(sections)
-		if share < 1024 {
-			share = 1024
+	slices.SortStableFunc(fields, func(a, b field) int {
+		if a.size == b.size {
+			return cmp.Compare(a.key, b.key)
 		}
-		if len(v.Text) > share {
-			keep := v.Text[:share/2] + "\n...[diag 截断]...\n" + v.Text[len(v.Text)-share/2:]
-			sections[k] = Section{Text: keep, Err: v.Err}
+		return cmp.Compare(a.size, b.size)
+	})
+	for i, f := range fields {
+		share := remaining / (len(fields) - i)
+		remaining -= min(f.size, share)
+		if f.size <= share {
+			continue
 		}
-		budget -= share
-		if budget <= 0 {
+		s := r.Sections[f.key]
+		if f.isErr {
+			s.Err = abbreviate(s.Err, share)
+		} else {
+			s.Text = abbreviate(s.Text, share)
+		}
+		r.Sections[f.key] = s
+	}
+}
+
+// jsonRuneBytes 对齐 encoding/json 默认 HTML 转义，不含外侧引号。
+// 非法 UTF-8 通过宽度 1 区别于合法的 U+FFFD。
+func jsonRuneBytes(r rune, width int) int {
+	switch r {
+	case '"', '\\', '\n', '\r', '\t', '\b', '\f':
+		return 2
+	case '<', '>', '&', '\u2028', '\u2029':
+		return 6
+	}
+	if r < 0x20 || r == utf8.RuneError && width == 1 {
+		return 6
+	}
+	return width
+}
+
+// 超出报告上限后只需判定它放不下。
+func jsonSize(s string) int {
+	if len(s) > maxTotalBytes {
+		return maxTotalBytes + 1
+	}
+	n := 0
+	for len(s) > 0 && n <= maxTotalBytes {
+		r, w := utf8.DecodeRuneInString(s)
+		n += jsonRuneBytes(r, w)
+		s = s[w:]
+	}
+	return n
+}
+
+const marker = "\n...[diag 截断]...\n"
+
+// 调用方已确认超限。按完整字符从两端取样，中间不再扫描。
+func abbreviate(s string, limit int) string {
+	left := limit - jsonSize(marker)
+	if left < 0 {
+		return ""
+	}
+	reserveTail := left / 2
+	head, tail := 0, len(s)
+	for head < tail {
+		r, w := utf8.DecodeRuneInString(s[head:tail])
+		cost := jsonRuneBytes(r, w)
+		if left-cost < reserveTail {
 			break
 		}
+		head += w
+		left -= cost
 	}
+	for head < tail {
+		r, w := utf8.DecodeLastRuneInString(s[head:tail])
+		cost := jsonRuneBytes(r, w)
+		if left < cost {
+			break
+		}
+		tail -= w
+		left -= cost
+	}
+	return s[:head] + marker + s[tail:]
 }
